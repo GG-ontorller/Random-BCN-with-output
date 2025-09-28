@@ -1,0 +1,37 @@
+import numpy as np
+from typing import List, Tuple
+
+def _bits_to_int(b: np.ndarray) -> int:
+    s = 0
+    for i in range(b.size):
+        s |= (int(b[i]) & 1) << i
+    return s
+
+def enumerate_columns(net) -> np.ndarray:
+    P = 1 << net.n
+    Q = 1 << net.m
+    X = ((np.arange(P)[:, None] >> np.arange(net.n)) & 1).astype(np.uint8)
+    U = ((np.arange(Q)[:, None] >> np.arange(net.m)) & 1).astype(np.uint8)
+    rows = np.empty((P * Q, 4), dtype=np.int64)
+    idx = 0
+    for ui in range(Q):
+        ub = U[ui]
+        for xi in range(P):
+            xb = X[xi]
+            xn = net.step(xb, ub)
+            rows[idx, 0] = (ui << net.n) | xi
+            rows[idx, 1] = xi
+            rows[idx, 2] = ui
+            rows[idx, 3] = _bits_to_int(xn)
+            idx += 1
+    return rows
+
+def progressive_datasets_8(net, shuffle_seed: int | None = None) -> Tuple[List[np.ndarray], np.ndarray, list]:
+    data = enumerate_columns(net)
+    N = data.shape[0]
+    order = np.arange(N)
+    rng = np.random.default_rng(shuffle_seed) if shuffle_seed is not None else np.random.default_rng()
+    rng.shuffle(order)
+    bounds = [(N * k) // 8 for k in range(9)]
+    datasets = [data[order[:b]] for b in bounds]
+    return datasets, order, bounds
