@@ -1,0 +1,166 @@
+from dataclasses import dataclass
+from typing import List, Tuple, Dict, Any, Optional
+import numpy as np
+
+@dataclass
+class ParentVar:
+    source: str
+    index: int
+    neg: bool
+
+@dataclass
+class NodeRule:
+    parents: List[ParentVar]
+    ops: List[str]
+
+class RandomBCN:
+    def __init__(
+        self,
+        n: int,
+        m: Optional[int] = None,
+        seed: Optional[int] = None,
+        p_input: float = 0.3,
+        p_neg: float = 0.3,
+        in_deg_choices: Tuple[int, ...] = (2, 3, 4),
+        bin_ops: Tuple[str, ...] = ("AND", "OR", "XOR"),
+    ) -> None:
+        assert n >= 1
+        self.n = int(n)
+        self.rng = np.random.default_rng(seed) if seed is not None else np.random.default_rng()
+        self.seed = seed
+        self.p_input = float(p_input)
+        self.p_neg = float(p_neg)
+        self.in_deg_choices = tuple(in_deg_choices)
+        self.bin_ops = tuple(bin_ops)
+        if m is None:
+            self.m = int(self.rng.choice([1, 2]))
+        else:
+            assert m in (1, 2)
+            self.m = int(m)
+        self.p = int(np.ceil(self.n / 2))
+        self.output_indices = np.sort(self.rng.choice(self.n, size=self.p, replace=False)).tolist()
+        self.rules: List[NodeRule] = []
+        for _ in range(self.n):
+            k_cands = [k for k in self.in_deg_choices if k <= self.n + self.m]
+            if not k_cands:
+                k_cands = [min(2, self.n + self.m)]
+            k_i = int(self.rng.choice(k_cands))
+            parents = self._sample_parents_unique(k_i)
+            ops_between = [str(self.rng.choice(self.bin_ops)) for _ in range(k_i - 1)]
+            self.rules.append(NodeRule(parents=parents, ops=ops_between))
+        self.adj_x = np.zeros((self.n, self.n), dtype=np.uint8)
+        self.adj_u = np.zeros((self.n, self.m), dtype=np.uint8)
+        for i, rule in enumerate(self.rules):
+            for p in rule.parents:
+                if p.source == 'x':
+                    self.adj_x[i, p.index] = 1
+                else:
+                    self.adj_u[i, p.index] = 1
+
+    def _sample_parents_unique(self, k: int) -> List[ParentVar]:
+        avail_x = set(range(self.n))
+        avail_u = set(range(self.m))
+        parents: List[ParentVar] = []
+        while len(parents) < k:
+            choose_u = (self.rng.random() < self.p_input) and (len(avail_u) > 0)
+            if choose_u:
+                j = int(self.rng.choice(sorted(avail_u)))
+                avail_u.remove(j)
+                neg = bool(self.rng.random() < self.p_neg)
+                parents.append(ParentVar('u', j, neg))
+            else:
+                if len(avail_x) > 0:
+                    j = int(self.rng.choice(sorted(avail_x)))
+                    avail_x.remove(j)
+                    neg = bool(self.rng.random() < self.p_neg)
+                    parents.append(ParentVar('x', j, neg))
+                elif len(avail_u) > 0:
+                    j = int(self.rng.choice(sorted(avail_u)))
+                    avail_u.remove(j)
+                    neg = bool(self.rng.random() < self.p_neg)
+                    parents.append(ParentVar('u', j, neg))
+                else:
+                    raise RuntimeError("k > n + m")
+        return parents
+
+    @staticmethod
+    def _as_bit_array(val, length: int, name: str) -> np.ndarray:
+        if isinstance(val, (int, np.integer)):
+            if val < 0:
+                raise ValueError(f"{name} must be nonnegative")
+            bits = [(val >> i) & 1 for i in range(length)]
+            return np.array(bits, dtype=np.uint8)
+        arr = np.array(val, dtype=np.uint8).reshape(-1)
+        if arr.size != length:
+            raise ValueError(f"{name} length {arr.size} != {length}")
+        return (arr != 0).astype(np.uint8)
+
+    @staticmethod
+    def _apply_binop(a: int, b: int, op: str) -> int:
+        if op == 'AND':
+            return (a & b) & 1
+        elif op == 'OR':
+            return (a | b) & 1
+        elif op == 'XOR':
+            return (a ^ b) & 1
+        else:
+            raise ValueError(op)
+
+    def step(self, x, u):
+        x_arr = self._as_bit_array(x, self.n, "x")
+        u_arr = self._as_bit_array(u, self.m, "u")
+        x_next = np.zeros(self.n, dtype=np.uint8)
+        for i, rule in enumerate(self.rules):
+            vals = []
+            for p in rule.parents:
+                v = x_arr[p.index] if p.source == 'x' else u_arr[p.index]
+                v = (1 - v) if p.neg else v
+                vals.append(int(v))
+            acc = vals[0]
+            for j in range(1, len(vals)):
+                acc = self._apply_binop(acc, vals[j], rule.ops[j - 1])
+            x_next[i] = acc & 1
+        return x_next
+
+    def output(self, x):
+        x_arr = self._as_bit_array(x, self.n, "x")
+        return x_arr[self.output_indices].copy()
+
+    def adjacency(self) -> Tuple[np.ndarray, np.ndarray]:
+        return self.adj_x.copy(), self.adj_u.copy()
+
+    def pretty(self) -> str:
+        def pstr(p: ParentVar) -> str:
+            name = f"{p.source}{p.index+1}"
+            return f"¬{name}" if p.neg else name
+        lines = []
+        for i, rule in enumerate(self.rules):
+            expr = pstr(rule.parents[0])
+            for j in range(1, len(rule.parents)):
+                expr = f"({expr} {rule.ops[j-1]} {pstr(rule.parents[j])})"
+            lines.append(f"x{i+1}^+ = {expr}")
+        y_list = ", ".join(f"x{idx+1}" for idx in self.output_indices)
+        lines.append(f"y = [{y_list}]  (p = {self.p})")
+        return "\n".join(lines)
+
+    def to_dict(self) -> Dict[str, Any]:
+        nodes = []
+        for rule in self.rules:
+            parents = [{"source": p.source, "index": p.index, "neg": p.neg} for p in rule.parents]
+            nodes.append({"parents": parents, "ops": list(rule.ops)})
+        return {
+            "n": self.n,
+            "m": self.m,
+            "p": self.p,
+            "seed": self.seed,
+            "output_indices": list(self.output_indices),
+            "nodes": nodes,
+            "adj_x": self.adj_x.tolist(),
+            "adj_u": self.adj_u.tolist(),
+        }
+
+if __name__ == "__main__":
+    net = RandomBCN(n=8, seed=None)
+    print("m =", net.m, "| p =", net.p, "| outputs =", net.output_indices)
+    print(net.pretty())
+
